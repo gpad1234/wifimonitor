@@ -1,0 +1,23 @@
+{
+  "appId": "com.signalbench.monitor",
+  "productName": "SignalBench",
+  "directories": {
+    "output": "release"
+  },
+  "files": [
+    "dist/**/*",
+    "dist-electron/**/*",
+    "package.json"
+  ],
+  "mac": {
+    "category": "public.app-category.utilities",
+    "target": ["dmg", "zip"]
+  },
+  "win": {
+    "target": ["nsis", "portable"]
+  },
+  "linux": {
+    "category": "Network",
+    "target": ["AppImage", "deb"]
+  }
+}
