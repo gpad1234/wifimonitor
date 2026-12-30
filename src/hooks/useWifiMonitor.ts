@@ -489,12 +489,16 @@ export function useWifiMonitor() {
     [evaluateAlerts, alerts],
   );
 
-  // Pre-seed 32 samples immediately so the oscilloscope is richly populated on first paint
+  // Pre-seed 32 samples immediately in simulator mode; run a single scan on boot in Electron
   const seededRef = useRef(false);
   useEffect(() => {
     if (seededRef.current) return;
     seededRef.current = true;
     const now = Date.now();
+    if (isElectronRuntime()) {
+      void performScan(false, now);
+      return;
+    }
     const preloadCount = 32;
     void (async () => {
       for (let i = preloadCount; i >= 1; i--) {
@@ -503,13 +507,29 @@ export function useWifiMonitor() {
     })();
   }, [performScan]);
 
-  // Continuous live polling interval
+  // Continuous non-overlapping polling loop (waits for each scan to finish)
   useEffect(() => {
     if (isPaused) return;
-    const timer = window.setInterval(() => {
-      void performScan(true);
+    let cancelled = false;
+    let timer: number | null = null;
+
+    const tick = async () => {
+      await performScan(true);
+      if (!cancelled) {
+        timer = window.setTimeout(() => {
+          void tick();
+        }, prefs.pollIntervalMs);
+      }
+    };
+
+    timer = window.setTimeout(() => {
+      void tick();
     }, prefs.pollIntervalMs);
-    return () => window.clearInterval(timer);
+
+    return () => {
+      cancelled = true;
+      if (timer !== null) window.clearTimeout(timer);
+    };
   }, [isPaused, prefs.pollIntervalMs, performScan]);
 
   // Switch simulator scenario cleanly

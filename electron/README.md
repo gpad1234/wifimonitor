@@ -11,14 +11,15 @@ npm install -D electron electron-builder
 ## Compile Electron Main Process
 
 ```bash
-npx tsc electron/main.ts electron/preload.ts electron/wifiScanner.ts --outDir dist-electron --module commonjs --target es2022 --esModuleInterop --skipLibCheck
+npx tsc -p tsconfig.electron.json
+echo '{"type":"commonjs"}' > dist-electron/package.json
 ```
 
 ## Build & Run Desktop App
 
 ```bash
 npm run build
-ELECTRON_ENTRY=dist-electron/main.js npx electron dist-electron/main.js
+npx electron dist-electron/main.js
 ```
 
 ## Package Installers (macOS / Windows / Linux)

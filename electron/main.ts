@@ -6,6 +6,7 @@ import {
   Menu,
   nativeImage,
   Notification,
+  session,
   Tray,
 } from 'electron';
 import {scanNativeWifi} from './wifiScanner';
@@ -165,6 +166,17 @@ function registerIpc() {
 }
 
 app.whenReady().then(() => {
+  session.defaultSession.webRequest.onHeadersReceived((details, callback) => {
+    callback({
+      responseHeaders: {
+        ...details.responseHeaders,
+        'Content-Security-Policy': [
+          "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src 'self' https://fonts.gstatic.com data:; img-src 'self' data:; connect-src 'self';",
+        ],
+      },
+    });
+  });
+
   registerIpc();
   createWindow();
   setupTray();

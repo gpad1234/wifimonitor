@@ -1,7 +1,11 @@
 import {execFile} from 'node:child_process';
+import {existsSync} from 'node:fs';
 import {promisify} from 'node:util';
 
 const execFileAsync = promisify(execFile);
+
+const AIRPORT_BIN =
+  '/System/Library/PrivateFrameworks/Apple80211.framework/Versions/Current/Resources/airport';
 
 export interface NativeWifiNetwork {
   bssid: string;
@@ -45,6 +49,21 @@ function channelToBandAndFreq(channel: number): {
   };
 }
 
+function parseWidth(raw: string, band: '2.4 GHz' | '5 GHz' | '6 GHz'): 20 | 40 | 80 | 160 {
+  if (raw.includes('160')) return 160;
+  if (raw.includes('80')) return 80;
+  if (raw.includes('40') || raw.includes('+1') || raw.includes('-1')) return 40;
+  return band === '2.4 GHz' ? 20 : 80;
+}
+
+function normalizeMac(mac: string): string {
+  return mac
+    .split(':')
+    .map((part) => part.padStart(2, '0'))
+    .join(':')
+    .toUpperCase();
+}
+
 /** Linux scanner using nmcli (safe execFile, no shell interpolation) */
 async function scanLinux(): Promise<NativeWifiNetwork[]> {
   const {stdout} = await execFileAsync(
@@ -61,7 +80,7 @@ async function scanLinux(): Promise<NativeWifiNetwork[]> {
       '--rescan',
       'auto',
     ],
-    {timeout: 4000},
+    {timeout: 8000, maxBuffer: 4 * 1024 * 1024},
   );
 
   const now = Date.now();
@@ -69,7 +88,6 @@ async function scanLinux(): Promise<NativeWifiNetwork[]> {
   const nets: NativeWifiNetwork[] = [];
 
   for (const line of lines) {
-    // Split on unescaped colons
     const parts = line.split(/(?<!\\):/).map((s) => s.replace(/\\:/g, ':').trim());
     if (parts.length < 8) continue;
     const [inUse, bssid, ssid, chanStr, freqStr, rateStr, signalStr, security] = parts;
@@ -84,7 +102,7 @@ async function scanLinux(): Promise<NativeWifiNetwork[]> {
     const linkRateMbps = Number.parseInt(rateStr, 10) || 0;
 
     nets.push({
-      bssid: bssid.toUpperCase(),
+      bssid: normalizeMac(bssid),
       ssid: ssid || '<Hidden Network>',
       vendor: 'Unknown',
       band: frequencyMhz >= 5925 ? '6 GHz' : band,
@@ -111,7 +129,7 @@ async function scanWindows(): Promise<NativeWifiNetwork[]> {
   const {stdout} = await execFileAsync(
     'netsh',
     ['wlan', 'show', 'networks', 'mode=bssid'],
-    {timeout: 4000},
+    {timeout: 8000, maxBuffer: 4 * 1024 * 1024},
   );
   const now = Date.now();
   const nets: NativeWifiNetwork[] = [];
@@ -127,7 +145,7 @@ async function scanWindows(): Promise<NativeWifiNetwork[]> {
     const {band, freq} = channelToBandAndFreq(currentChannel);
     const noise = band === '2.4 GHz' ? -88 : -92;
     nets.push({
-      bssid: currentBssid.toUpperCase(),
+      bssid: normalizeMac(currentBssid),
       ssid: currentSsid,
       vendor: 'Unknown',
       band,
@@ -168,31 +186,139 @@ async function scanWindows(): Promise<NativeWifiNetwork[]> {
   return nets;
 }
 
-/** macOS scanner using system_profiler SPAirPortDataType */
-async function scanMacOS(): Promise<NativeWifiNetwork[]> {
+/** Fast macOS scanner using Apple's legacy airport CLI (present on macOS 12/13) */
+async function scanMacOSAirport(): Promise<NativeWifiNetwork[]> {
+  if (!existsSync(AIRPORT_BIN)) return [];
+
+  const now = Date.now();
+  const byBssid = new Map<string, NativeWifiNetwork>();
+  let connectedBssid = '';
+  let connectedSsid = '';
+
+  // 1. Query current connected link (-I is very fast, ~50ms)
+  try {
+    const {stdout: infoOut} = await execFileAsync(AIRPORT_BIN, ['-I'], {
+      timeout: 3000,
+    });
+    const kv = new Map<string, string>();
+    for (const rawLine of infoOut.split(/\r?\n/)) {
+      const idx = rawLine.indexOf(':');
+      if (idx === -1) continue;
+      kv.set(rawLine.slice(0, idx).trim(), rawLine.slice(idx + 1).trim());
+    }
+
+    const rssi = Number.parseInt(kv.get('agrCtlRSSI') || '', 10);
+    const noise = Number.parseInt(kv.get('agrCtlNoise') || '', 10);
+    const rawChan = kv.get('channel') || '1';
+    const channel = Number.parseInt(rawChan, 10) || 1;
+    const rawBssid = kv.get('BSSID') || '';
+    const ssid = kv.get('SSID') || '<Hidden Network>';
+    const txRate = Number.parseInt(kv.get('lastTxRate') || '0', 10) || 0;
+    const linkAuth = kv.get('link auth') || 'Unknown';
+    const state = kv.get('state') || '';
+
+    if (state === 'running' && Number.isFinite(rssi) && rssi !== 0) {
+      const bssid = rawBssid ? normalizeMac(rawBssid) : `CONNECTED-${ssid.toUpperCase()}`;
+      connectedBssid = bssid;
+      connectedSsid = ssid;
+      const {band, freq} = channelToBandAndFreq(channel);
+      const safeNoise = Number.isFinite(noise) && noise !== 0 ? noise : band === '2.4 GHz' ? -88 : -92;
+      byBssid.set(bssid, {
+        bssid,
+        ssid,
+        vendor: 'Unknown',
+        band,
+        channel,
+        frequencyMhz: freq,
+        widthMhz: parseWidth(rawChan, band),
+        rssi,
+        noise: safeNoise,
+        snr: rssi - safeNoise,
+        quality: rssiToQuality(rssi),
+        security: linkAuth.toUpperCase(),
+        standard: band === '5 GHz' ? 'Wi-Fi 6' : 'Wi-Fi 5',
+        linkRateMbps: txRate,
+        packetLossPct: 0,
+        connected: true,
+        lastSeen: now,
+      });
+    }
+  } catch {
+    // Continue to nearby scan even if -I fails
+  }
+
+  // 2. Scan nearby access points (-s takes ~1-3s on macOS 12/13)
+  try {
+    const {stdout: scanOut} = await execFileAsync(AIRPORT_BIN, ['-s'], {
+      timeout: 8000,
+      maxBuffer: 4 * 1024 * 1024,
+    });
+    const lines = scanOut.split(/\r?\n/).slice(1).filter(Boolean);
+    for (const line of lines) {
+      // Anchor from BSSID rightward so SSIDs containing spaces parse cleanly
+      const match = line.match(
+        /^(.*?)\s+([0-9a-fA-F]{1,2}(?::[0-9a-fA-F]{1,2}){5})\s+(-?\d+)\s+([0-9,+]+)\s+\S+\s+\S+\s*(.*)$/,
+      );
+      if (!match) continue;
+      const [, rawSsid, rawBssid, rssiStr, rawChan, security] = match;
+      const bssid = normalizeMac(rawBssid);
+      const ssid = rawSsid.trim() || '<Hidden Network>';
+      const rssi = Number.parseInt(rssiStr, 10);
+      const channel = Number.parseInt(rawChan, 10) || 1;
+      if (!Number.isFinite(rssi)) continue;
+
+      const existing = byBssid.get(bssid);
+      if (existing) {
+        existing.security = security.trim() || existing.security;
+        existing.widthMhz = parseWidth(rawChan, existing.band);
+        continue;
+      }
+
+      const {band, freq} = channelToBandAndFreq(channel);
+      const noise = band === '2.4 GHz' ? -88 : -92;
+      const isConnected =
+        (connectedBssid && bssid === connectedBssid) ||
+        (!connectedBssid && connectedSsid !== '' && ssid === connectedSsid);
+
+      byBssid.set(bssid, {
+        bssid,
+        ssid,
+        vendor: 'Unknown',
+        band,
+        channel,
+        frequencyMhz: freq,
+        widthMhz: parseWidth(rawChan, band),
+        rssi,
+        noise,
+        snr: rssi - noise,
+        quality: rssiToQuality(rssi),
+        security: security.trim() || 'Open',
+        standard: band === '5 GHz' ? 'Wi-Fi 6' : 'Wi-Fi 5',
+        linkRateMbps: 0,
+        packetLossPct: 0,
+        connected: Boolean(isConnected),
+        lastSeen: now,
+      });
+    }
+  } catch {
+    // If -s fails or is deprecated (macOS 14.4+), still return connected -I entry if found
+  }
+
+  return Array.from(byBssid.values()).sort((a, b) => Number(b.connected) - Number(a.connected) || b.rssi - a.rssi);
+}
+
+/** Fallback macOS scanner using system_profiler SPAirPortDataType */
+async function scanMacOSProfiler(): Promise<NativeWifiNetwork[]> {
   const {stdout} = await execFileAsync(
     'system_profiler',
     ['SPAirPortDataType', '-json'],
-    {timeout: 6000},
+    {timeout: 15000, maxBuffer: 10 * 1024 * 1024},
   );
   const parsed = JSON.parse(stdout) as {
     SPAirPortDataType?: Array<{
       spairport_airport_interfaces?: Array<{
-        spairport_current_network_information?: {
-          _name?: string;
-          spairport_network_channel?: string;
-          spairport_network_bssid?: string;
-          spairport_security_mode?: string;
-          spairport_signal_noise?: string;
-          spairport_network_rate?: number;
-        };
-        spairport_airport_other_local_wireless_networks?: Array<{
-          _name?: string;
-          spairport_network_channel?: string;
-          spairport_network_bssid?: string;
-          spairport_security_mode?: string;
-          spairport_signal_noise?: string;
-        }>;
+        spairport_current_network_information?: Record<string, unknown>;
+        spairport_airport_other_local_wireless_networks?: Array<Record<string, unknown>>;
       }>;
     }>;
   };
@@ -202,47 +328,39 @@ async function scanMacOS(): Promise<NativeWifiNetwork[]> {
   const now = Date.now();
   const nets: NativeWifiNetwork[] = [];
 
-  const parseEntry = (
-    entry: {
-      _name?: string;
-      spairport_network_channel?: string;
-      spairport_network_bssid?: string;
-      spairport_security_mode?: string;
-      spairport_signal_noise?: string;
-      spairport_network_rate?: number;
-    },
-    connected: boolean,
-  ) => {
-    const chMatch = (entry.spairport_network_channel || '').match(/(\d+)/);
+  const parseEntry = (entry: Record<string, unknown>, connected: boolean) => {
+    const chStr = String(entry.spairport_network_channel || '');
+    const chMatch = chStr.match(/(\d+)/);
     const channel = chMatch ? Number.parseInt(chMatch[1], 10) : 1;
-    const snMatch = (entry.spairport_signal_noise || '').match(/(-?\d+)\s*dBm\s*\/\s*(-?\d+)\s*dBm/);
+    const snStr = String(entry.spairport_signal_noise || '');
+    const snMatch = snStr.match(/(-?\d+)\s*dBm\s*\/\s*(-?\d+)\s*dBm/i);
     const rssi = snMatch ? Number.parseInt(snMatch[1], 10) : -70;
     const noise = snMatch ? Number.parseInt(snMatch[2], 10) : -92;
     const {band, freq} = channelToBandAndFreq(channel);
-    const is6G = (entry.spairport_network_channel || '').includes('6GHz');
+    const is6G = /6\s*GHz/i.test(chStr);
     const finalBand = is6G ? '6 GHz' : band;
+    const rawBssid = String(entry.spairport_network_bssid || '').trim();
+    const name = String(entry._name || '<Hidden Network>');
+    const rate = Number(entry.spairport_network_rate || 0) || 0;
 
     nets.push({
-      bssid: (entry.spairport_network_bssid || `MAC-${nets.length}`).toUpperCase(),
-      ssid: entry._name || '<Hidden Network>',
+      bssid: rawBssid ? normalizeMac(rawBssid) : `AP-${finalBand.replace(/\s+/g, '')}-${channel}-${nets.length}`,
+      ssid: name,
       vendor: 'Unknown',
       band: finalBand,
       channel,
       frequencyMhz: is6G ? 5950 + channel * 5 : freq,
-      widthMhz: (entry.spairport_network_channel || '').includes('160MHz')
-        ? 160
-        : (entry.spairport_network_channel || '').includes('80MHz')
-          ? 80
-          : (entry.spairport_network_channel || '').includes('40MHz')
-            ? 40
-            : 20,
+      widthMhz: parseWidth(chStr, finalBand),
       rssi,
       noise,
       snr: rssi - noise,
       quality: rssiToQuality(rssi),
-      security: (entry.spairport_security_mode || 'Unknown').replace('spairport_security_mode_', ''),
+      security: String(entry.spairport_security_mode || 'Unknown').replace(
+        'spairport_security_mode_',
+        '',
+      ),
       standard: is6G ? 'Wi-Fi 6E' : finalBand === '5 GHz' ? 'Wi-Fi 6' : 'Wi-Fi 5',
-      linkRateMbps: entry.spairport_network_rate || 0,
+      linkRateMbps: rate,
       packetLossPct: 0,
       connected,
       lastSeen: now,
@@ -258,34 +376,72 @@ async function scanMacOS(): Promise<NativeWifiNetwork[]> {
   return nets;
 }
 
+async function scanMacOS(): Promise<NativeWifiNetwork[]> {
+  // Prefer fast airport CLI (sub-second on macOS 12/13), then system_profiler
+  const airportNets = await scanMacOSAirport();
+  if (airportNets.length > 0) return airportNets;
+  return scanMacOSProfiler();
+}
+
+let inFlightScan: Promise<{
+  networks: NativeWifiNetwork[];
+  source: 'native' | 'unavailable';
+  message?: string;
+}> | null = null;
+
 export async function scanNativeWifi(): Promise<{
   networks: NativeWifiNetwork[];
   source: 'native' | 'unavailable';
   message?: string;
 }> {
-  try {
-    if (process.platform === 'linux') {
-      const networks = await scanLinux();
-      return {networks, source: networks.length > 0 ? 'native' : 'unavailable'};
+  if (inFlightScan) return inFlightScan;
+
+  inFlightScan = (async () => {
+    try {
+      if (process.platform === 'linux') {
+        const networks = await scanLinux();
+        return {
+          networks,
+          source: networks.length > 0 ? 'native' : 'unavailable',
+          message: networks.length === 0 ? 'nmcli returned no Wi-Fi networks.' : undefined,
+        };
+      }
+      if (process.platform === 'win32') {
+        const networks = await scanWindows();
+        return {
+          networks,
+          source: networks.length > 0 ? 'native' : 'unavailable',
+          message: networks.length === 0 ? 'netsh returned no Wi-Fi networks.' : undefined,
+        };
+      }
+      if (process.platform === 'darwin') {
+        const networks = await scanMacOS();
+        return {
+          networks,
+          source: networks.length > 0 ? 'native' : 'unavailable',
+          message:
+            networks.length === 0
+              ? 'macOS Wi-Fi scan returned no networks. Ensure Wi-Fi is turned on.'
+              : undefined,
+        };
+      }
+      return {
+        networks: [],
+        source: 'unavailable',
+        message: `Unsupported platform: ${process.platform}`,
+      };
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Wi-Fi scan command unavailable';
+      console.error('[SignalBench wifiScanner]', msg);
+      return {
+        networks: [],
+        source: 'unavailable',
+        message: msg,
+      };
+    } finally {
+      inFlightScan = null;
     }
-    if (process.platform === 'win32') {
-      const networks = await scanWindows();
-      return {networks, source: networks.length > 0 ? 'native' : 'unavailable'};
-    }
-    if (process.platform === 'darwin') {
-      const networks = await scanMacOS();
-      return {networks, source: networks.length > 0 ? 'native' : 'unavailable'};
-    }
-    return {
-      networks: [],
-      source: 'unavailable',
-      message: `Unsupported platform: ${process.platform}`,
-    };
-  } catch (err) {
-    return {
-      networks: [],
-      source: 'unavailable',
-      message: err instanceof Error ? err.message : 'Wi-Fi scan command unavailable',
-    };
-  }
+  })();
+
+  return inFlightScan;
 }
