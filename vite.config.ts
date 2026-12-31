@@ -1,5 +1,6 @@
 import tailwindcss from '@tailwindcss/vite';
 import react from '@vitejs/plugin-react';
+import {createHash} from 'crypto';
 import fs from 'fs';
 import path from 'path';
 import {defineConfig} from 'vite';
@@ -10,6 +11,27 @@ export default defineConfig(() => {
     plugins: [
       react(),
       tailwindcss(),
+      // Fills in the service worker's offline file list from the build output.
+      {
+        name: 'service-worker-precache',
+        apply: 'build',
+        closeBundle(error?: Error): void {
+          const distDir = path.resolve(__dirname, 'dist');
+          const swPath = path.join(distDir, 'sw.js');
+          if (error || !fs.existsSync(swPath)) return;
+          const files = (fs.readdirSync(distDir, {recursive: true}) as string[])
+            .filter((f) => f !== 'sw.js' && fs.statSync(path.join(distDir, f)).isFile())
+            .map((f) => './' + f.split(path.sep).join('/'))
+            .sort();
+          const hash = createHash('sha256');
+          for (const f of files) hash.update(f).update(fs.readFileSync(path.join(distDir, f)));
+          const sw = fs
+            .readFileSync(swPath, 'utf8')
+            .replace('__BUILD_ID__', hash.digest('hex').slice(0, 12))
+            .replace('__PRECACHE__', JSON.stringify(files));
+          fs.writeFileSync(swPath, sw);
+        },
+      },
       // Copies src/assets into dist/ so root-relative URLs like
       // "/src/assets/images/..." (e.g. generate_image output) still resolve
       // in production builds. Do not remove.

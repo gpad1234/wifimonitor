@@ -126,7 +126,7 @@ export default function App() {
   };
 
   return (
-    <div className="flex h-screen overflow-hidden bg-slate-50 dark:bg-[#0B0E14] text-slate-900 dark:text-slate-100">
+    <div className="flex h-dvh overflow-hidden bg-slate-50 dark:bg-[#0B0E14] text-slate-900 dark:text-slate-100">
       <Sidebar
         activeSection={activeSection}
         onSelect={setActiveSection}

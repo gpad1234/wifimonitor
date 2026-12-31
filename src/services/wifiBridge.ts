@@ -63,7 +63,10 @@ export async function triggerDesktopNotification(
   if (typeof window !== 'undefined' && 'Notification' in window) {
     if (Notification.permission === 'granted') {
       try {
-        new Notification(title, {body});
+        // Android browsers only allow notifications through the service worker.
+        const registration = await navigator.serviceWorker?.getRegistration();
+        if (registration) await registration.showNotification(title, {body});
+        else new Notification(title, {body});
         return true;
       } catch {
         return false;
