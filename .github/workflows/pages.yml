@@ -26,7 +26,8 @@ jobs:
         with:
           node-version: 22
           cache: npm
-      - run: npm ci
+      # esbuild 0.25 is older than the optional peer range Vite 8 declares.
+      - run: npm ci --legacy-peer-deps
         env:
           # The web build doesn't need the Electron desktop binary.
           ELECTRON_SKIP_BINARY_DOWNLOAD: '1'
