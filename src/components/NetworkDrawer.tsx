@@ -58,7 +58,7 @@ export function NetworkDrawer({
               )}
             </div>
             <p className="font-mono text-xs text-slate-500 dark:text-slate-400 mt-0.5">
-              {network.bssid} · {network.vendor}
+              {network.bssid.startsWith('NOBSSID-') ? 'BSSID unavailable' : network.bssid} · {network.vendor}
             </p>
           </div>
           <div className="flex items-center gap-1 shrink-0">

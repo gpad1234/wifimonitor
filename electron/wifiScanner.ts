@@ -186,6 +186,14 @@ async function scanWindows(): Promise<NativeWifiNetwork[]> {
   return nets;
 }
 
+/**
+ * Stand-in ID for when macOS withholds the BSSID (no Location Services access).
+ * Access points sharing a name and channel collapse into one entry.
+ */
+function placeholderId(ssid: string, channel: number): string {
+  return `NOBSSID-${ssid}-CH${channel}`;
+}
+
 /** Fast macOS scanner using Apple's legacy airport CLI (present on macOS 12/13) */
 async function scanMacOSAirport(): Promise<NativeWifiNetwork[]> {
   if (!existsSync(AIRPORT_BIN)) return [];
@@ -218,7 +226,7 @@ async function scanMacOSAirport(): Promise<NativeWifiNetwork[]> {
     const state = kv.get('state') || '';
 
     if (state === 'running' && Number.isFinite(rssi) && rssi !== 0) {
-      const bssid = rawBssid ? normalizeMac(rawBssid) : `CONNECTED-${ssid.toUpperCase()}`;
+      const bssid = rawBssid ? normalizeMac(rawBssid) : placeholderId(ssid, channel);
       connectedBssid = bssid;
       connectedSsid = ssid;
       const {band, freq} = channelToBandAndFreq(channel);
@@ -255,22 +263,29 @@ async function scanMacOSAirport(): Promise<NativeWifiNetwork[]> {
     });
     const lines = scanOut.split(/\r?\n/).slice(1).filter(Boolean);
     for (const line of lines) {
-      // Anchor from BSSID rightward so SSIDs containing spaces parse cleanly
+      // Anchor on the RSSI, channel and HT columns so SSIDs containing spaces parse
+      // cleanly. The BSSID column is blank without Location Services access.
       const match = line.match(
-        /^(.*?)\s+([0-9a-fA-F]{1,2}(?::[0-9a-fA-F]{1,2}){5})\s+(-?\d+)\s+([0-9,+]+)\s+\S+\s+\S+\s*(.*)$/,
+        /^(.*?)\s+(?:([0-9a-fA-F]{1,2}(?::[0-9a-fA-F]{1,2}){5})\s+)?(-\d+)\s+(\d+(?:,[+-]?\d+)?)\s+[YN]\s+\S+\s*(.*)$/,
       );
       if (!match) continue;
       const [, rawSsid, rawBssid, rssiStr, rawChan, security] = match;
-      const bssid = normalizeMac(rawBssid);
       const ssid = rawSsid.trim() || '<Hidden Network>';
       const rssi = Number.parseInt(rssiStr, 10);
       const channel = Number.parseInt(rawChan, 10) || 1;
       if (!Number.isFinite(rssi)) continue;
+      const bssid = rawBssid ? normalizeMac(rawBssid) : placeholderId(ssid, channel);
 
       const existing = byBssid.get(bssid);
       if (existing) {
         existing.security = security.trim() || existing.security;
         existing.widthMhz = parseWidth(rawChan, existing.band);
+        // Several access points can share a placeholder ID: keep the strongest.
+        if (!rawBssid && !existing.connected && rssi > existing.rssi) {
+          existing.rssi = rssi;
+          existing.snr = rssi - existing.noise;
+          existing.quality = rssiToQuality(rssi);
+        }
         continue;
       }
 
